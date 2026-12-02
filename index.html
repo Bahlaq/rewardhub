@@ -168,14 +168,17 @@
 
         window.addEventListener('error', function (e) {
           var t = e.target;
-          // Only treat SCRIPT/LINK as fatal packager failures.
-          // Remote <img> (e.g. offer logos from CDN) can 404/500 — let React onError handle those.
-          if (t && (t.tagName === 'SCRIPT' || t.tagName === 'LINK')) {
-            window.__rhShow(
-              'Asset failed to load',
-              t.tagName + ': ' + (t.src || t.href || '(no src)') +
-              '\n\nCheck that vite.config.ts has base:"./" and build.outDir:"www".'
-            );
+          // Resource load errors fire on the element (IMG/SCRIPT/LINK/…).
+          // Runtime JS errors fire on window. Never wipe the UI for IMG/etc.
+          if (t && t !== window && t.tagName) {
+            if (t.tagName === 'SCRIPT' || t.tagName === 'LINK') {
+              window.__rhShow(
+                'Asset failed to load',
+                t.tagName + ': ' + (t.src || t.href || '(no src)') +
+                '\n\nCheck that vite.config.ts has base:"./" and build.outDir:"www".'
+              );
+            }
+            // IMG (and other media) failures: let React onError handle fallbacks.
             return;
           }
           var msg = e.message || '';
