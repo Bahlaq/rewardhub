@@ -168,7 +168,9 @@
 
         window.addEventListener('error', function (e) {
           var t = e.target;
-          if (t && (t.tagName === 'SCRIPT' || t.tagName === 'LINK' || t.tagName === 'IMG')) {
+          // Only treat SCRIPT/LINK as fatal packager failures.
+          // Remote <img> (e.g. offer logos from CDN) can 404/500 — let React onError handle those.
+          if (t && (t.tagName === 'SCRIPT' || t.tagName === 'LINK')) {
             window.__rhShow(
               'Asset failed to load',
               t.tagName + ': ' + (t.src || t.href || '(no src)') +
