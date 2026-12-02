@@ -175,9 +175,10 @@ workflows:
       email:
         recipients:
           - m.bahlaq@dv8dm.com
+        # Off: every Android build was emailing on both success and failure.
         notify:
-          success: true
-          failure: true
+          success: false
+          failure: false
 
   ios_testflight:
     name: iOS TestFlight
