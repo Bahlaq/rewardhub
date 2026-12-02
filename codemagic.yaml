@@ -154,7 +154,7 @@ workflows:
             fi
           fi
 
-          # Restore committed app build.gradle (CM_* signing, targetSdk 36, versionCode 23).
+          # Restore committed app build.gradle (CM_* signing, targetSdk 36, versionCode 24).
           # Cap add regenerates android/, so without this the old signing path can reappear.
           git checkout HEAD -- android/app/build.gradle
           echo "✅ Restored committed android/app/build.gradle (CM_KEYSTORE_PATH-only signing)"
