@@ -83,12 +83,12 @@ workflows:
             fi
           fi
 
-          # Gradle 8.11.1 + AGP 8.9.1 (required for compileSdk / targetSdk 36)
+          # Gradle 8.13 + AGP 8.11.1 (same pin that builds on current CI)
           if [ -f "android/gradle/wrapper/gradle-wrapper.properties" ]; then
-            printf "distributionBase=GRADLE_USER_HOME\ndistributionPath=wrapper/dists\ndistributionUrl=https\://services.gradle.org/distributions/gradle-8.11.1-all.zip\nzipStoreBase=GRADLE_USER_HOME\nzipStorePath=wrapper/dists\n" > android/gradle/wrapper/gradle-wrapper.properties
+            printf "distributionBase=GRADLE_USER_HOME\ndistributionPath=wrapper/dists\ndistributionUrl=https\://services.gradle.org/distributions/gradle-8.13-all.zip\nzipStoreBase=GRADLE_USER_HOME\nzipStorePath=wrapper/dists\n" > android/gradle/wrapper/gradle-wrapper.properties
           fi
           if [ -f "android/build.gradle" ]; then
-            sed -i '' 's/com.android.tools.build:gradle:[0-9.]*/com.android.tools.build:gradle:8.9.1/g' android/build.gradle
+            sed -i '' 's/com.android.tools.build:gradle:[0-9.]*/com.android.tools.build:gradle:8.11.1/g' android/build.gradle
             if ! grep -q "com.google.gms:google-services" android/build.gradle; then
               sed -i '' '/dependencies {/a \
               classpath "com.google.gms:google-services:4.4.1"' android/build.gradle
@@ -179,3 +179,92 @@ workflows:
         notify:
           success: false
           failure: false
+
+  ios_testflight:
+    name: iOS TestFlight
+    max_build_duration: 120
+    instance_type: mac_mini_m2
+    integrations:
+      app_store_connect: naqel_asc
+    environment:
+      node: 22
+      xcode: latest
+      cocoapods: default
+      groups:
+        - ios_signing
+      vars:
+        BUNDLE_ID: com.rewardhub.official.app
+        PREVIOUS_STORE_BUILD: "17"
+    scripts:
+      - name: Install Node 22
+        script: |
+          brew install node@22
+          brew link --overwrite node@22
+          node -v
+      - name: Set up keychain
+        script: keychain initialize
+      - name: Fetch signing files
+        script: |
+          set -e
+          mkdir -p /tmp/certs
+          if [ -z "${CERTIFICATE_PRIVATE_KEY:-}" ]; then
+            echo "Missing CERTIFICATE_PRIVATE_KEY in Codemagic group 'ios_signing'."
+            exit 1
+          fi
+          printf '%s\n' "$CERTIFICATE_PRIVATE_KEY" > /tmp/cert_key.pem
+          app-store-connect fetch-signing-files "$BUNDLE_ID" \
+            --type IOS_APP_STORE \
+            --create \
+            --certificate-key=@file:/tmp/cert_key.pem \
+            --certificates-dir=/tmp/certs \
+            --p12-password=123456
+      - name: Add certificates to keychain
+        script: |
+          set -e
+          shopt -s nullglob
+          CERTS=(/tmp/certs/*.p12)
+          if [ ${#CERTS[@]} -eq 0 ]; then
+            echo "No .p12 files in /tmp/certs"
+            exit 1
+          fi
+          for p12 in "${CERTS[@]}"; do
+            keychain add-certificates \
+              --certificate "$p12" \
+              --certificate-password 123456
+          done
+      - name: Set up code signing settings on Xcode project
+        script: xcode-project use-profiles --project ios/App/App.xcodeproj
+      - name: Install dependencies and sync iOS
+        script: |
+          set -e
+          npm install --legacy-peer-deps
+          npm run build
+          npx cap sync ios
+      - name: Install CocoaPods dependencies
+        script: |
+          set -e
+          cd ios/App
+          pod install
+      - name: Build IPA
+        script: |
+          set -e
+          NEW_BUILD=$((PREVIOUS_STORE_BUILD + BUILD_NUMBER))
+          echo "Building IPA with build-number=$NEW_BUILD"
+          sed -i '' "s/CURRENT_PROJECT_VERSION = [0-9]*/CURRENT_PROJECT_VERSION = $NEW_BUILD/" ios/App/App.xcodeproj/project.pbxproj
+          xcode-project build-ipa \
+            --workspace ios/App/App.xcworkspace \
+            --scheme App \
+            --export-options-plist=/Users/builder/export_options.plist
+    artifacts:
+      - build/ios/ipa/*.ipa
+      - /tmp/xcodebuild_logs/*.log
+    publishing:
+      email:
+        recipients:
+          - m.bahlaq@dv8dm.com
+        notify:
+          success: true
+          failure: true
+      app_store_connect:
+        auth: integration
+        submit_to_testflight: true
