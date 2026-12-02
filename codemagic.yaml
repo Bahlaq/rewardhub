@@ -50,37 +50,45 @@ workflows:
           python3 write_manifest.py
 
           # google-services.json — restore committed file first (rm -rf android wiped it).
-          # Codemagic macOS prints: base64: stdin: (null): error decoding base64 input stream
-          # when firebase_secrets.GOOGLE_SERVICES_JSON is empty, whitespace, or not base64.
-          # Never let that abort the step; fall back to the committed file.
+          # Only override it when GOOGLE_SERVICES_JSON decodes/parses as REAL JSON.
+          # A truncated or mangled secret used to overwrite the good committed file and
+          # fail :app:processReleaseGoogleServices with MalformedJsonException
+          # (e.g. Unterminated object at $.project_info.storage_bucket).
           git checkout HEAD -- android/app/google-services.json 2>/dev/null || true
           GS_SRC="${GOOGLE_SERVICES_JSON:-}"
-          # Trim whitespace / quotes Codemagic sometimes wraps around secrets.
           GS_SRC="$(printf '%s' "$GS_SRC" | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"//' -e 's/"$//')"
+          GS_VALIDATE="python3 scripts/validate_google_services.py"
+
+          INJECTED=0
           if [ -n "$GS_SRC" ] && [ "$GS_SRC" != "null" ] && [ "$GS_SRC" != "(null)" ]; then
             TMP_RAW="$(mktemp)"
             TMP_GS="$(mktemp)"
             printf '%s' "$GS_SRC" >"$TMP_RAW"
             # Swallow all base64 stderr. macOS uses -D; GNU uses -d/--decode.
-            # Do not use -i/-o flags: they mean different things on each platform.
             if { base64 -D <"$TMP_RAW" >"$TMP_GS" \
                 || base64 --decode <"$TMP_RAW" >"$TMP_GS" \
                 || base64 -d <"$TMP_RAW" >"$TMP_GS"; } >/dev/null 2>&1 \
-              && [ -s "$TMP_GS" ] && head -c 1 "$TMP_GS" | grep -q '{'; then
+              && [ -s "$TMP_GS" ] && $GS_VALIDATE "$TMP_GS" >/dev/null; then
               mkdir -p android/app
-              mv "$TMP_GS" android/app/google-services.json
+              cp "$TMP_GS" android/app/google-services.json
+              INJECTED=1
               echo "✅ google-services.json injected from GOOGLE_SERVICES_JSON (base64)"
-            elif head -c 1 "$TMP_RAW" | grep -q '{'; then
+            elif $GS_VALIDATE "$TMP_RAW" >/dev/null; then
               mkdir -p android/app
               cp "$TMP_RAW" android/app/google-services.json
+              INJECTED=1
               echo "✅ google-services.json injected from GOOGLE_SERVICES_JSON (raw JSON)"
             else
-              echo "⚠️ GOOGLE_SERVICES_JSON is set but not valid base64/JSON — keeping committed file"
-              echo "   Fix firebase_secrets.GOOGLE_SERVICES_JSON in Codemagic (base64 of google-services.json, or raw JSON)."
+              echo "⚠️ GOOGLE_SERVICES_JSON set but not valid google-services JSON — keeping committed file"
+              echo "   Fix firebase_secrets.GOOGLE_SERVICES_JSON in Codemagic (full base64 or full raw JSON)."
             fi
             rm -f "$TMP_RAW" "$TMP_GS"
           else
             echo "ℹ️ GOOGLE_SERVICES_JSON empty/unset — using committed android/app/google-services.json if present"
+          fi
+
+          if [ "$INJECTED" != "1" ]; then
+            git checkout HEAD -- android/app/google-services.json 2>/dev/null || true
           fi
           if [ ! -f android/app/google-services.json ] && [ -f "google-services.json" ]; then
             mkdir -p android/app
@@ -90,6 +98,10 @@ workflows:
           if [ ! -f android/app/google-services.json ]; then
             echo "❌ android/app/google-services.json missing after sync"
             echo "   Commit android/app/google-services.json or set a valid GOOGLE_SERVICES_JSON in Codemagic group firebase_secrets."
+            exit 1
+          fi
+          if ! $GS_VALIDATE android/app/google-services.json; then
+            echo "❌ android/app/google-services.json is not valid JSON for the Google Services plugin"
             exit 1
           fi
           echo "✅ Using android/app/google-services.json ($(wc -c < android/app/google-services.json | tr -d ' ') bytes)"
