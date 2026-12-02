@@ -128,13 +128,27 @@ async function initAdMob(): Promise<boolean> {
       AdMobPlugin = mod.AdMob;
       RewardAdEvents = mod.RewardAdPluginEvents;
       BannerAdEvents = mod.BannerAdPluginEvents;
-      var allowed = await requestConsentBeforeAds();
-      if (!allowed) {
-        adsBlockedByConsent = true;
-        console.warn('[AdMob] not initialized: consent required and not obtained');
-        return false;
+      // UMP is required before the first iOS ad request. On Android the
+      // same call can reject ("Activity is null") during cold start and
+      // was blocking every later banner and rewarded request.
+      if (isIos()) {
+        var allowed = await requestConsentBeforeAds();
+        if (!allowed) {
+          adsBlockedByConsent = true;
+          console.warn('[AdMob] not initialized: consent required and not obtained');
+          return false;
+        }
       }
-      await AdMobPlugin.initialize({ initializeForTesting: false });
+      try {
+        await AdMobPlugin.initialize({ initializeForTesting: false });
+      } catch (firstErr) {
+        if (isIos()) throw firstErr;
+        // bannerExecutor.initialize() NPEs if the content view has no
+        // child yet. Retry once the activity layout is up.
+        console.warn('[AdMob] Android init retry:', firstErr);
+        await delay(600);
+        await AdMobPlugin.initialize({ initializeForTesting: false });
+      }
       admobReady = true;
       console.log('[AdMob] Initialized OK on', Capacitor.getPlatform(), adIds());
       return true;
@@ -227,6 +241,33 @@ export function useAds(uid?: string) {
 
   var showBanner = useCallback(async function () {
     if (!isNative) return;
+    // Android showBanner() never resolves if an AdView already exists
+    // (the plugin returns without call.resolve). Keep the single
+    // show-then-resume path here. The load-event wait below is iOS.
+    if (!isIos()) {
+      var androidOk = await initAdMob();
+      if (!androidOk || !AdMobPlugin) return;
+      try {
+        var androidIds = adIds();
+        console.log('[Banner] requesting', androidIds.banner, 'on android');
+        if (!bannerRef.current) {
+          await AdMobPlugin.showBanner({
+            adId: androidIds.banner,
+            adSize: 'ADAPTIVE_BANNER',
+            position: 'BOTTOM_CENTER',
+            margin: 100,
+            isTesting: testingFlag('banner'),
+          });
+          bannerRef.current = true;
+        } else {
+          await AdMobPlugin.resumeBanner();
+        }
+      } catch (e) {
+        bannerRef.current = false;
+        console.error('[Banner]', e);
+      }
+      return;
+    }
     bannerHidden.current = false;
     if (bannerRef.current && AdMobPlugin) {
       try {
@@ -321,26 +362,11 @@ export function useAds(uid?: string) {
       console.log('[AppOpen] skipped — not supported by AdMob plugin on iOS. Unit', IOS_AD_IDS.appOpen, 'is never requested.');
       return;
     }
-    if (typeof AdMobPlugin?.prepareAppOpenAd !== 'function' ||
-        typeof AdMobPlugin?.showAppOpenAd !== 'function') {
-      console.warn('[AppOpen] skipped — plugin methods missing');
-      return;
-    }
-    var ok = await initAdMob();
-    if (!ok || !AdMobPlugin) return;
-
-    try {
-      console.log('[AppOpen] Preparing:', adIds().appOpen);
-      await AdMobPlugin.prepareAppOpenAd({
-        adId: adIds().appOpen,
-        isTesting: ANDROID_IS_TESTING_APPOPEN,
-      });
-      console.log('[AppOpen] Showing...');
-      await AdMobPlugin.showAppOpenAd();
-      console.log('[AppOpen] Shown OK');
-    } catch (err: any) {
-      console.warn('[AppOpen] Failed:', err && err.message ? err.message : err);
-    }
+    // Same plugin on Android: AdMob.java has no prepareAppOpenAd /
+    // showAppOpenAd. The Capacitor proxy still exposes them as functions,
+    // so a typeof check does not catch it. The native call rejects with
+    // "not implemented" and that rejection was the Android error screen.
+    console.log('[AppOpen] skipped — not supported by AdMob plugin 6.2.0 on Android. Unit', adIds().appOpen, 'is never requested.');
   }, [isNative]);
 
   var recordAdWatch = useCallback(async function () {
