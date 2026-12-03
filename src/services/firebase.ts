@@ -193,7 +193,7 @@ export const firebaseService = {
       token: token,
       platform: platform,
       updatedAt: serverTimestamp(),
-      appVersion: '14.0.4',
+      appVersion: '14.0.5',
     }, { merge: true });
     console.log('[firebase.ts] ★ setDoc SUCCESS — token saved to Firestore!');
   },

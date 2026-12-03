@@ -14,8 +14,8 @@ android {
         // Play Automatic Protection requires minSdk 24+
         minSdkVersion 24
         targetSdkVersion 36
-        versionCode 24
-        versionName "14.0.4"
+        versionCode 25
+        versionName "14.0.5"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
             ignoreAssetsPattern '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
