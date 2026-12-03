@@ -168,7 +168,14 @@
 
         window.addEventListener('error', function (e) {
           var t = e.target;
-          if (t && (t.tagName === 'SCRIPT' || t.tagName === 'LINK' || t.tagName === 'IMG')) {
+          // Capture-phase resource errors. Remote <img> failures (Firestore offer
+          // logos, gstatic icons, etc.) must NOT wipe the app — React onError
+          // soft-fails those. Only local SCRIPT/LINK boot assets are fatal.
+          if (t && t.tagName === 'IMG') {
+            console.warn('[asset] img failed:', t.src || '(no src)');
+            return;
+          }
+          if (t && (t.tagName === 'SCRIPT' || t.tagName === 'LINK')) {
             window.__rhShow(
               'Asset failed to load',
               t.tagName + ': ' + (t.src || t.href || '(no src)') +
@@ -187,6 +194,14 @@
             detail =
               ((e.error && e.error.stack) || (e.error && e.error.message) || msg) +
               '\nFile: ' + (e.filename || '(unknown)') + ':' + (e.lineno || 0) + ':' + (e.colno || 0);
+          }
+          // Match unhandledrejection: after React mounts, log only — do not
+          // replace the whole UI for a non-fatal runtime error.
+          var loader = document.getElementById('rh-loader');
+          var booting = !!(loader && loader.parentNode);
+          if (!booting) {
+            console.error('[JS error]', detail);
+            return;
           }
           window.__rhShow('JS error', detail);
         }, true);
