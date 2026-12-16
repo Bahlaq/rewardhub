@@ -150,7 +150,7 @@ workflows:
               sed -i '' 's|</application>|        <meta-data android:name="com.google.android.gms.ads.APPLICATION_ID" android:value="ca-app-pub-1560161047680443~4972275282"/>\n    </application>|' "$MANIFEST"
             fi
             if ! grep -q "com.google.firebase.messaging.default_notification_channel_id" "$MANIFEST"; then
-              sed -i '' 's|</application>|        <meta-data android:name="com.google.firebase.messaging.default_notification_channel_id" android:value="rewardhub_default"/>\n    </application>|' "$MANIFEST"
+              sed -i '' 's|</application>|        <meta-data android:name="com.google.firebase.messaging.default_notification_channel_id" android:value="new_codes"/>\n    </application>|' "$MANIFEST"
             fi
           fi
 

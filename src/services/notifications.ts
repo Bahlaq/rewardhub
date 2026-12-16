@@ -1,11 +1,36 @@
 import { Capacitor } from '@capacitor/core';
+import { firebaseService } from './firebase';
+import {
+  ANDROID_NOTIFICATION_CHANNEL_ID,
+  BROADCAST_TOPICS,
+  canSaveFcmToken,
+  offerIdFromPushData,
+} from './pushRouting';
 
-type TokenCallback = (token: string) => void;
+export { offerIdFromPushData, canSaveFcmToken };
+
+type OpenHandler = (offerId: string | null) => void;
 type PushPlugin = typeof import('@capacitor/push-notifications').PushNotifications;
+type FcmPlugin = typeof import('@capacitor-community/fcm').FCM;
 
-let registerCalled = false;
+const PERM_AT_KEY = 'rh_push_perm_at';
+const PERM_RETRY_MS = 24 * 60 * 60 * 1000;
+
+let bootPromise: Promise<void> | null = null;
 let listenersAttached = false;
+let registerCalled = false;
+let permissionFlowStarted = false;
+let latestToken: string | null = null;
+let authUid: string | null = null;
+let lastSavedKey = '';
+let openHandler: OpenHandler | null = null;
+let pendingOpen: { offerId: string | null } | null = null;
 let PushNotifications: PushPlugin | null = null;
+let Fcm: FcmPlugin | null = null;
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 async function loadPushPlugin(): Promise<PushPlugin | null> {
   if (PushNotifications) return PushNotifications;
@@ -21,197 +46,257 @@ async function loadPushPlugin(): Promise<PushPlugin | null> {
   }
 }
 
-async function ensureDefaultChannel(): Promise<void> {
+async function loadFcmPlugin(): Promise<FcmPlugin | null> {
+  if (Fcm) return Fcm;
+  try {
+    const mod = await import('@capacitor-community/fcm');
+    Fcm = mod.FCM;
+    return Fcm;
+  } catch (e) {
+    console.warn('[Push] FCM plugin unavailable (non-fatal):', e);
+    return null;
+  }
+}
+
+/**
+ * Remember where a notification tap should go until React is listening.
+ * `offerId === null` means "open the offers list".
+ */
+export function setPushOpenHandler(handler: OpenHandler | null): void {
+  openHandler = handler;
+  if (handler && pendingOpen) {
+    const pending = pendingOpen;
+    pendingOpen = null;
+    handler(pending.offerId);
+  }
+}
+
+function deliverOpen(offerId: string | null): void {
+  if (openHandler) openHandler(offerId);
+  else pendingOpen = { offerId };
+}
+
+/**
+ * Called whenever auth changes. Signed-in Firebase users (Google or
+ * anonymous) get their token written to `fcm_tokens/{uid}`. Guests with
+ * a `local_guest_*` id stay on the topics only — security rules reject
+ * that write, and it is intentional.
+ */
+export function setBroadcastUser(uid: string | null | undefined): void {
+  authUid = canSaveFcmToken(uid) ? uid : null;
+  void persistToken();
+}
+
+async function persistToken(): Promise<void> {
+  const uid = authUid;
+  const token = latestToken;
+  if (!uid || !token) return;
+  const key = `${uid}:${token}`;
+  if (key === lastSavedKey) return;
+
+  const waits = [0, 1000, 3000];
+  for (let attempt = 0; attempt < waits.length; attempt++) {
+    if (waits[attempt] > 0) await delay(waits[attempt]);
+    if (authUid !== uid || latestToken !== token) return;
+    try {
+      await firebaseService.saveFcmToken(uid, token, Capacitor.getPlatform());
+      lastSavedKey = key;
+      console.log('[Push] token saved');
+      return;
+    } catch (e) {
+      console.warn('[Push] token save failed', attempt + 1, e);
+    }
+  }
+}
+
+async function subscribeTopics(): Promise<void> {
+  const fcm = await loadFcmPlugin();
+  if (!fcm) return;
+  for (let i = 0; i < BROADCAST_TOPICS.length; i++) {
+    const topic = BROADCAST_TOPICS[i];
+    let subscribed = false;
+    for (let attempt = 0; attempt < 3 && !subscribed; attempt++) {
+      try {
+        await fcm.subscribeTo({ topic });
+        subscribed = true;
+        console.log('[Push] subscribed', topic);
+      } catch (e) {
+        console.warn('[Push] subscribe failed', topic, attempt + 1, e);
+        await delay(800 * (attempt + 1));
+      }
+    }
+  }
+}
+
+/**
+ * Registration yields an FCM token on Android. On iOS, AppDelegate
+ * converts the APNs device token and posts the FCM token. `FCM.getToken()`
+ * is the same registration token and is what topic subscription needs.
+ */
+async function captureFcmToken(fromRegistration: string | null): Promise<void> {
+  if (fromRegistration) {
+    latestToken = fromRegistration;
+    await persistToken();
+  }
+  const fcm = await loadFcmPlugin();
+  if (fcm) {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        const result = await fcm.getToken();
+        const token = result && typeof result.token === 'string' ? result.token : '';
+        if (token) {
+          latestToken = token;
+          await subscribeTopics();
+          await persistToken();
+          return;
+        }
+      } catch (e) {
+        console.warn('[Push] getToken failed', attempt + 1, e);
+      }
+      await delay(700 * (attempt + 1));
+    }
+  }
+  await subscribeTopics();
+}
+
+async function attachListeners(Push: PushPlugin): Promise<void> {
+  if (listenersAttached) return;
+  listenersAttached = true;
+  // Capacitor 6 addListener returns a Promise — must await/catch or it
+  // surfaces as an unhandledrejection (and the boot overlay kills the UI).
+  await Promise.all([
+    Push.addListener('registration', (token) => {
+      try {
+        const raw = token && typeof token === 'object' ? token.value : '';
+        void captureFcmToken(typeof raw === 'string' && raw.length > 0 ? raw : null);
+      } catch (e) {
+        console.error('[Push] registration handler threw', e);
+      }
+    }),
+    Push.addListener('registrationError', (err) => {
+      console.error('[Push] registrationError', err);
+    }),
+    Push.addListener('pushNotificationReceived', (notification) => {
+      console.log('[Push] foreground', notification && notification.title);
+    }),
+    Push.addListener('pushNotificationActionPerformed', (action) => {
+      if (action && action.actionId === 'dismiss') return;
+      deliverOpen(offerIdFromPushData(action));
+    }),
+  ]);
+}
+
+async function ensureChannel(Push: PushPlugin): Promise<void> {
   if (Capacitor.getPlatform() !== 'android') return;
-  const Push = await loadPushPlugin();
-  if (!Push) return;
   try {
     await Push.createChannel({
-      id: 'default',
-      name: 'General Notifications',
-      description: 'Reward updates and account activity',
-      importance: 3,
+      id: ANDROID_NOTIFICATION_CHANNEL_ID,
+      name: 'New codes',
+      description: 'Alerts when a new discount code is added',
+      importance: 4,
       visibility: 1,
       sound: 'default',
       lights: true,
       vibration: true,
     });
-    console.log('[Push][3] createChannel OK');
   } catch (e) {
-    console.warn('[Push][3] createChannel failed (non-fatal):', e);
+    console.warn('[Push] createChannel failed', e);
   }
 }
 
-async function attachListenersOnce(onToken: TokenCallback): Promise<void> {
-  if (listenersAttached) return;
-  const Push = await loadPushPlugin();
-  if (!Push) return;
-  listenersAttached = true;
-  console.log('[Push][4] attaching listeners...');
-  // Capacitor 6 addListener returns a Promise — must await/catch or it
-  // surfaces as an unhandledrejection (and our boot overlay kills the UI).
-  await Promise.all([
-    Push.addListener('registration', function (token: any) {
-      console.log('[Push][5] ★ registration event fired!');
-      try {
-        const raw = token && typeof token === 'object' ? token.value : token;
-        console.log('[Push][5] token len=' + (raw ? raw.length : 0));
-        if (typeof raw === 'string' && raw.length > 0) {
-          onToken(raw);
-        }
-      } catch (cbErr) {
-        console.error('[Push][5] onToken callback threw:', cbErr);
-      }
-    }),
-    Push.addListener('registrationError', function (err: any) {
-      console.error('[Push][5] ★ registrationError:', JSON.stringify(err));
-    }),
-    Push.addListener('pushNotificationReceived', function (n: any) {
-      console.log('[Push] received foregrounded:', n && n.title);
-    }),
-    Push.addListener('pushNotificationActionPerformed', function (a: any) {
-      console.log('[Push] action performed:', a && a.actionId);
-    }),
-  ]);
-  console.log('[Push][4] listeners attached ✓');
+async function registerIfNeeded(Push: PushPlugin): Promise<void> {
+  if (registerCalled) return;
+  registerCalled = true;
+  try {
+    await Push.register();
+    console.log('[Push] register() ok');
+  } catch (e) {
+    registerCalled = false;
+    console.error('[Push] register() failed', e);
+  }
 }
 
-// ═══════════════════════════════════════════════════════════════════════
-// Main entry — called when user taps "Enable Notifications" in our prompt.
-//
-// CRITICAL ANDROID FIX:
-// On aggressive OEMs (Samsung/Xiaomi), requestPermissions() shows the
-// system dialog which causes onPause/onResume — and the OS kills the
-// WebView process during the pause. The user then sees their home
-// screen and our app is gone.
-//
-// SOLUTION: On Android, call register() FIRST (no UI, safe). The FCM
-// token is obtained and saved to Firestore BEFORE the permission dialog
-// appears. Then we request permissions. If the app gets killed during
-// the dialog, the token is already saved — no harm done. POST_NOTIFICATIONS
-// permission only controls notification DISPLAY, not token registration,
-// so the token works regardless.
-//
-// On iOS, requestPermissions() does not cause the same crash. We can
-// keep the standard order: request permission, then register.
-// ═══════════════════════════════════════════════════════════════════════
-export async function initPushNotifications(
-  onToken: TokenCallback
-): Promise<void> {
-  console.log('[Push] initPushNotifications — platform:', Capacitor.getPlatform());
+async function requestPermissionSafely(Push: PushPlugin): Promise<boolean> {
+  try {
+    const current = await Push.checkPermissions();
+    if (current.receive === 'granted') return true;
+    if (current.receive === 'denied') {
+      console.log('[Push] permission denied — enable notifications in system settings');
+      return false;
+    }
 
-  if (!Capacitor.isNativePlatform()) return;
-  if (registerCalled) return;
+    if (Capacitor.getPlatform() === 'android') {
+      // Register already ran. Wait so the permission dialog does not
+      // land on top of the first frame or the app-open ad. Some OEM
+      // ROMs still kill the activity when the dialog is accepted; the
+      // token and topic subscription are already in flight by then.
+      await delay(3000);
+      const again = await Push.checkPermissions();
+      if (again.receive === 'granted') return true;
+      if (again.receive === 'denied') return false;
+    }
 
+    let last = 0;
+    try { last = Number(localStorage.getItem(PERM_AT_KEY) || '0'); } catch { last = 0; }
+    if (Number.isFinite(last) && last > 0 && Date.now() - last < PERM_RETRY_MS) {
+      console.log('[Push] permission prompt skipped (asked recently)');
+      return false;
+    }
+    try { localStorage.setItem(PERM_AT_KEY, String(Date.now())); } catch { /* private mode */ }
+
+    const next = await Push.requestPermissions();
+    return next.receive === 'granted';
+  } catch (e) {
+    console.warn('[Push] permission request failed', e);
+    return false;
+  }
+}
+
+async function boot(): Promise<void> {
   const Push = await loadPushPlugin();
   if (!Push) return;
+  await attachListeners(Push);
 
   if (Capacitor.getPlatform() === 'android') {
-    // ─── ANDROID PATH ──────────────────────────────────────────
-    // Step 1: channel + listeners + register (NO permission dialog yet).
-    // The FCM token comes back via the registration event listener.
-    await ensureDefaultChannel();
-    await attachListenersOnce(onToken);
-    try {
-      await Push.register();
-      registerCalled = true;
-      console.log('[Push] register() OK — token will arrive via event');
-    } catch (e) {
-      console.error('[Push] register() FAILED:', e);
-      return;
-    }
-
-    // IMPORTANT SAFETY CHANGE:
-    // We no longer call requestPermissions() on Android from inside the app.
-    // Some OEM ROMs still terminate the activity when the runtime permission
-    // dialog is accepted, which feels like a crash to the user.
-    //
-    // FCM token registration does not require POST_NOTIFICATIONS, so we keep
-    // token registration stable and avoid the crash path entirely.
-    // Notification display permission can still be enabled manually by users
-    // from Android system settings.
-
-    try {
-      const current = await Push.checkPermissions();
-      if (current.receive !== 'granted') {
-        console.log('[Push][android] permission is', current.receive, '— skipping in-app request to prevent OEM crash');
-      } else {
-        console.log('[Push][android] permission already granted');
-      }
-    } catch (e) {
-      console.error('[Push][android] checkPermissions FAILED:', e);
-    }
+    await ensureChannel(Push);
+    await registerIfNeeded(Push);
     return;
   }
 
-  // ─── iOS PATH ──────────────────────────────────────────────
-  // iOS doesn't have the OEM-kill problem. Standard order is fine.
   try {
-    const current = await Push.checkPermissions();
-    let granted = current.receive === 'granted';
-    if (!granted && current.receive !== 'denied') {
-      const next = await Push.requestPermissions();
-      granted = next.receive === 'granted';
-    }
-    if (!granted) {
-      console.log('[Push][ios] permission not granted');
-      return;
-    }
-    await attachListenersOnce(onToken);
-    await Push.register();
-    registerCalled = true;
-    console.log('[Push][ios] register() OK');
+    const status = await Push.checkPermissions();
+    if (status.receive === 'granted') await registerIfNeeded(Push);
   } catch (e) {
-    console.error('[Push][ios] FAILED:', e);
+    console.warn('[Push] iOS permission check failed', e);
   }
 }
 
-// ═══════════════════════════════════════════════════════════════════════
-// Silent startup registration — fires on every app start.
-// Handles two cases:
-//   1. iOS: user previously granted permission; register silently.
-//   2. Android: previous session got killed during permission dialog.
-//      We register silently (no permission dialog) — token is saved.
-// ═══════════════════════════════════════════════════════════════════════
-export async function checkAndRegisterIfPermissionAlreadyGranted(
-  onToken: TokenCallback
-): Promise<void> {
+/**
+ * Call once, as early as possible. Attaches tap/token listeners and, on
+ * Android, registers for an FCM token without showing a dialog.
+ * iOS registration waits until permission is already granted.
+ */
+export function startBroadcastPush(): void {
+  if (!Capacitor.isNativePlatform() || bootPromise) return;
+  bootPromise = boot();
+}
+
+/**
+ * Show the system notification prompt (Android 13+ POST_NOTIFICATIONS,
+ * iOS alert/sound/badge). Call after AdMob's own tracking prompt so the
+ * two system dialogs do not stack. No-ops on web.
+ */
+export async function requestNotificationPermission(): Promise<void> {
   if (!Capacitor.isNativePlatform()) return;
-  if (registerCalled) return;
+  startBroadcastPush();
+  if (bootPromise) await bootPromise;
+  if (permissionFlowStarted) return;
+  permissionFlowStarted = true;
 
   const Push = await loadPushPlugin();
   if (!Push) return;
-
-  try {
-    if (Capacitor.getPlatform() === 'android') {
-      // Android: ALWAYS register silently on startup (no permission dialog).
-      // FCM tokens work without POST_NOTIFICATIONS permission.
-      await ensureDefaultChannel();
-      await attachListenersOnce(onToken);
-      await Push.register();
-      registerCalled = true;
-      console.log('[Push][silent-android] register() OK on startup');
-      return;
-    }
-
-    // iOS: only register silently if permission already granted.
-    const status = await Push.checkPermissions();
-    if (status?.receive !== 'granted') return;
-    await attachListenersOnce(onToken);
-    await Push.register();
-    registerCalled = true;
-    console.log('[Push][silent-ios] register() OK');
-  } catch (e) {
-    console.warn('[Push][silent] failed (non-fatal):', e);
-  }
-}
-
-export async function removeAllPushListeners(): Promise<void> {
-  try {
-    const Push = await loadPushPlugin();
-    if (!Push) return;
-    await Push.removeAllListeners();
-  } catch (e) {
-    console.warn('[Push] removeAllListeners failed:', e);
+  const granted = await requestPermissionSafely(Push);
+  if (Capacitor.getPlatform() === 'ios' && granted) {
+    await registerIfNeeded(Push);
   }
 }
