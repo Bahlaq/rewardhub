@@ -60,7 +60,7 @@ iOS 14.5+ blocks IDFA access unless the user grants ATT permission. Without it, 
 **Implemented in v13.5.0:**
 
 - `capacitor-plugin-app-tracking-transparency` added to `package.json`.
-- `requestATTIfNeeded()` in `App.tsx` called in Phase 1 before AdMob init (IDFA availability is latched at SDK init).
+- Tracking permission is requested inside `initAdMobEarly()` in `src/hooks/useAds.ts`, before Mobile Ads starts, so the SDK does not latch a blank IDFA.
 
 **Info.plist requirement (you must add manually in Xcode):**
 
